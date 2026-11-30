@@ -1,0 +1,22 @@
+# Build outputs — the zip/tgz are GitHub Release artifacts, not sources.
+dist/
+
+# Scratch files from ad-hoc probing (test/_*.cjs) and editor droppings.
+test/_*
+*.log
+*.tmp
+
+# Never commit credentials or decrypted account dumps.
+acct-*.json
+*.key
+.env
+.env.*
+
+# Node / Bun
+node_modules/
+bun.lockb
+bun.lock
+
+# OS
+Thumbs.db
+.DS_Store

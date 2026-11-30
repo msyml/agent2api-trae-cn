@@ -1,0 +1,40 @@
+{
+  "name": "agent2api-trae-cn",
+  "version": "1.0.11",
+  "description": "Trae CN 提供商：版本自适应、浏览器授权登录、模型目录（含 Max 档）、流式对话与积分查询",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./server": "./index.mjs"
+  },
+  "files": [
+    "index.mjs",
+    "routing.mjs",
+    "trae.mjs",
+    "stream.mjs",
+    "version.mjs",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "keywords": [
+    "agent2api",
+    "magpie",
+    "opencode",
+    "opencode-plugin",
+    "trae",
+    "trae-cn-ide",
+    "bytedance"
+  ],
+  "license": "MIT",
+  "magpie": {
+    "name": "Trae CN · 版本自适应",
+    "summary": {
+      "zh": "字节 Trae CN 提供商。自动读取本机 Trae CN 的客户端版本号，避免上游以「版本过低」(20125) 拒绝；支持浏览器授权登录、自动续期、含 Max 档的完整模型目录、流式对话与积分查询。",
+      "en": "Trae CN provider that presents the installed IDE's own client version, so upstream does not answer 20125 (version too low); browser sign-in, automatic renewal, the full catalogue including Max tiers, streaming chat and credits."
+    },
+    "maxConcurrency": 8
+  }
+}

@@ -277,15 +277,17 @@ export function loginState({ variant = "ide" } = {}) {
     challenge,
     variant: VARIANTS[variant] ? variant : "ide",
     trace: randomUUID(),
-    machineId: randomUUID(),
-    deviceId: randomDigits(16),
+    // Trae CN now rejects some sign-ins made with the old 16-digit/UUID pair
+    // as 4011 access_rejected [U002]. Use the IDE-registered device shape.
+    machineId: randomBytes(32).toString("hex"),
+    deviceId: randomDigits(15),
   }
 }
 
 function randomDigits(n) {
   const bytes = randomBytes(n)
   let out = ""
-  for (const b of bytes) out += String(b % 10)
+  for (const [index, b] of bytes.entries()) out += String(index === 0 ? 1 + (b % 9) : b % 10)
   return out
 }
 
@@ -911,15 +913,60 @@ export function effortOf(value, levels = []) {
   return ""
 }
 
-// openChat performs the request and returns the raw Response so the caller can
-// stream it. A business error inside a 200 body is the caller's to detect.
-export async function openChat(credential, body) {
+// Some credentials issued with the old device shape are rejected with 4011
+// U002 even though the same account still works in the IDE. Keep the original
+// device first (renewal can be bound to it), and only retry that refusal with
+// a stable 15-digit/64-hex identity. Remember the outcome for this process so
+// a persistent account refusal does not double every subsequent request.
+const chatDeviceStates = new Map()
+
+function chatDeviceKey(credential) {
+  return String(credential?.uid || credential?.refreshToken || credential?.accessToken || "")
+}
+
+function derivedChatDevice(credential) {
+  const id = String(credential?.deviceId ?? "")
+  const mid = String(credential?.machineId ?? "")
+  const uid = String(credential?.uid ?? "")
+  const seed = `${id}\0${uid}\0${credential?.refreshToken ?? ""}`
+  const deviceId = /^\d{15}$/.test(id)
+    ? id
+    : String(100_000_000_000_000n + (BigInt("0x" + createHash("sha256").update(`trae-cn-device\0${seed}`).digest("hex").slice(0, 30)) % 900_000_000_000_000n))
+  const machineId = /^[0-9a-f]{64}$/i.test(mid)
+    ? mid
+    : createHash("sha256").update(`trae-cn-machine\0${seed}`).digest("hex")
+  return deviceId === id && machineId === mid ? credential : { ...credential, deviceId, machineId }
+}
+
+function sendChat(credential, body) {
   const host = modelHostOf(credential)
   return request(`${host}${PATHS.chat}`, {
     method: "POST",
     headers: identityHeaders(credential, { stream: true }),
     body: JSON.stringify(body),
   })
+}
+
+// openChat performs the request and returns the raw Response so the caller can
+// stream it. A business error inside a 200 body is the caller's to detect.
+export async function openChat(credential, body) {
+  const key = chatDeviceKey(credential)
+  const state = chatDeviceStates.get(key)
+  const derived = derivedChatDevice(credential)
+  const response = await sendChat(state === "derived" ? derived : credential, body)
+  if (response.status !== 403 || state || derived === credential) return response
+
+  const text = await response.text()
+  let refused = false
+  try {
+    const error = JSON.parse(text)
+    refused = Number(error?.code) === 4011 && error?.message === "access_rejected [U002]"
+  } catch { /* retain the original non-JSON error below */ }
+  if (!refused) return new Response(text, { status: response.status, statusText: response.statusText, headers: response.headers })
+
+  const retry = await sendChat(derived, body)
+  chatDeviceStates.set(key, retry.status === 200 ? "derived" : "original")
+  return retry
 }
 
 /* ───────────────────────────── credits ───────────────────────────── */

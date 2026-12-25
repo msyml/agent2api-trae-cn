@@ -16,7 +16,7 @@
 //     chat is asked for — not the display name.
 //   * Two version pairs exist and they are different strings; see version.mjs.
 
-import { createHash, randomBytes, randomUUID } from "node:crypto"
+import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from "node:crypto"
 import { describeCode, isSignInCode, TraeError } from "./stream.mjs"
 import { resolveVersions } from "./version.mjs"
 
@@ -272,9 +272,11 @@ export function authorizationUrl({ port, state, enterprise = false }) {
 // callback will be bound to, the product variant, and the trace id.
 export function loginState({ variant = "ide" } = {}) {
   const { verifier, challenge } = pkce()
+  const deviceKey = createDeviceKey()
   return {
     verifier,
     challenge,
+    ...deviceKey,
     variant: VARIANTS[variant] ? variant : "ide",
     trace: randomUUID(),
     // Trae CN now rejects some sign-ins made with the old 16-digit/UUID pair
@@ -282,6 +284,27 @@ export function loginState({ variant = "ide" } = {}) {
     machineId: randomBytes(32).toString("hex"),
     deviceId: randomDigits(15),
   }
+}
+
+// Trae persists this key pair against the registered device id. Keeping it in
+// the account credential is equally important: a refresh with a different
+// public key would be a different, unregistered device, not a key rotation.
+export function createDeviceKey() {
+  const { publicKey, privateKey } = generateKeyPairSync("ec", {
+    namedCurve: "P-256",
+    publicKeyEncoding: { type: "spki", format: "pem" },
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  })
+  return { publicKey, privateKey }
+}
+
+// The IDE signs the refresh grant, not the authorization-code grant. Its
+// canonical payload is six LF-separated fields; the EC signature is the
+// ASN.1/DER form returned by node:crypto (not a raw R||S signature).
+export function deviceProof(clientId, refreshToken, privateKey, { timestamp = Math.floor(Date.now() / 1000), nonce = randomBytes(16).toString("hex") } = {}) {
+  if (!privateKey) throw new TraeError("该账号缺少设备签名密钥，请重新登录以绑定新设备", { signIn: "expired" })
+  const payload = ["POST", PATHS.exchangeToken, clientId, refreshToken, String(timestamp), nonce].join("\n")
+  return { Signature: sign("sha256", Buffer.from(payload), privateKey).toString("base64"), Timestamp: timestamp, Nonce: nonce }
 }
 
 function randomDigits(n) {
@@ -305,7 +328,7 @@ function deviceInfo(state) {
     ClientVersion: versions.ideVersion,
     // An empty DevicePublicKey is refused as a device-binding rejection, so a
     // key is generated per sign-in and kept with the credential.
-    DevicePublicKey: "",
+    DevicePublicKey: state.publicKey ?? "",
     DeviceBrand: "Microsoft",
     DeviceCPU: "",
     OSInfo: "windows",
@@ -525,19 +548,25 @@ export async function refreshToken(credential) {
 
   let last = null
   for (const clientId of candidates) {
+    const info = deviceInfo({ ...credential, variant: credential.variant || "ide" })
     const res = await postJson(
       `${HOSTS.auth}${PATHS.exchangeToken}`,
       {
         ClientID: clientId,
         ClientSecret: "",
         RefreshToken: credential.refreshToken,
+        DeviceInfo: info,
+        DeviceProof: deviceProof(clientId, credential.refreshToken, credential.privateKey),
         IDEVersion: versions.ideVersion,
       },
       {
         "content-type": "application/json",
         "x-cloudide-token": "",
         "user-agent": `Trae/${versions.ideVersion}`,
-      }
+        // The official client presents the old access token while refreshing.
+        ...(credential.accessToken ? { "x-cloudide-token": credential.accessToken } : {}),
+      },
+      { timeout: 15000 }
     )
     if (res.status < 400) {
       const parsed = parseTokens(res.json)

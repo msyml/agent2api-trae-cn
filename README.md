@@ -96,6 +96,8 @@ Trae 用「客户端版本号」决定一个客户端能做什么。版本号写
 
 个人版登录兼容直接回调、`url=` 包装的本机回调，以及 IDE 的 `authCodeInfo` JSON / 双层编码。
 回调后换证和账号校验共限时 2 分钟；失败会显示真实原因，不会只停留在「认证中」。
+登录会生成 P-256 设备密钥，刷新令牌换证携带与 IDE 一致的 `DeviceProof` 签名。
+设备公私钥随账号保存；旧账号缺少设备私钥时需要重新登录，以免错误换绑设备。
 
 ## 个人版积分校验
 
@@ -153,7 +155,7 @@ powershell -ExecutionPolicy Bypass -File build.ps1 -NoTgz
 ## 测试
 
 ```bash
-node test/translate.mjs   # 离线：流翻译 / 工具调用 / 回调与完整模拟登录 / 个人积分校验（58 项）
+node test/translate.mjs   # 离线：流翻译 / 工具调用 / 登录与设备证明 / 个人积分校验（62 项）
 node test/host.mjs        # 宿主加载：包形状、登录方式、loader 契约（13 项）
 node test/live.mjs        # 真实上游：目录、对话、Max 路由、工具调用、余额（7 项，需本机已登录账号）
 ```

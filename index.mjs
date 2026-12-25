@@ -123,13 +123,20 @@ function signIn({ enterprise = false, variant = "ide" } = {}) {
   const state = loginState({ variant })
   let server
   let settle
+  const sockets = new Set()
 
   const arrived = new Promise((resolve, reject) => {
     let settled = false
     settle = (error, callback) => {
       if (settled) return
       settled = true
-      setTimeout(() => server?.close(), 300)
+      // Close idle keep-alive connections as well as the listener. Otherwise a
+      // callback browser can keep a completed login's event loop alive.
+      setTimeout(() => {
+        for (const socket of sockets) socket.destroy()
+        sockets.clear()
+        server?.close()
+      }, 300)
       if (error) reject(error)
       else resolve(callback)
     }
@@ -154,6 +161,10 @@ function signIn({ enterprise = false, variant = "ide" } = {}) {
         .writeHead(callback.error ? 400 : 200, { "content-type": "text/html; charset=utf-8" })
         .end(`<!doctype html><meta charset="utf-8"><body style="font-family:system-ui;padding:40px">${page}</body>`)
       settle(callback.error ? new TraeError(callback.error) : null, callback)
+    })
+    server.on("connection", (socket) => {
+      sockets.add(socket)
+      socket.once("close", () => sockets.delete(socket))
     })
 
     const timer = setTimeout(() => settle(new TraeError("登录超时（5 分钟内没有完成授权）")), SIGN_IN_TIMEOUT_MS)
@@ -182,6 +193,8 @@ function credentialOf(auth) {
     uid: auth?.uid ?? "",
     machineId: auth?.machineId ?? "",
     deviceId: auth?.deviceId ?? "",
+    publicKey: auth?.publicKey ?? "",
+    privateKey: auth?.privateKey ?? "",
     authClientId: auth?.authClientId ?? "",
     realm: auth?.realm ?? "",
     accountType: auth?.accountType ?? "",
@@ -270,6 +283,8 @@ export async function TraeCNAuthPlugin() {
           refresh: next.refreshToken || credential.refreshToken,
           expires: next.expiresAt || Date.now() + 7 * 24 * 3600 * 1000,
           authClientId: next.authClientId || credential.authClientId,
+          publicKey: credential.publicKey,
+          privateKey: credential.privateKey,
         }
       },
 
@@ -409,7 +424,7 @@ export async function TraeCNAuthPlugin() {
             let who
             try {
               if (!verifiedAccess) {
-                const next = await refreshToken(credentialOf({ access, refresh, authClientId: verifiedClientId }))
+                const next = await refreshToken(credentialOf({ ...parsed, access, refresh, authClientId: verifiedClientId }))
                 verifiedAccess = next.accessToken
                 verifiedRefresh = next.refreshToken || refresh
                 verifiedExpires = next.expiresAt
@@ -428,6 +443,8 @@ export async function TraeCNAuthPlugin() {
               nickname: who?.nickname ?? String(parsed.nickname ?? ""),
               machineId: String(parsed.machineId ?? ""),
               deviceId: String(parsed.deviceId ?? ""),
+              publicKey: String(parsed.publicKey ?? ""),
+              privateKey: String(parsed.privateKey ?? ""),
               authClientId: verifiedClientId,
             }
           },
@@ -490,7 +507,15 @@ function browserMethod({ enterprise }) {
             if (!access) {
               if (refresh) {
                 // Either page may hand back a refresh token directly.
-                const next = await withinDeadline(refreshToken({ refreshToken: refresh, authClientId }))
+                const next = await withinDeadline(refreshToken({
+                  accessToken: access,
+                  refreshToken: refresh,
+                  authClientId,
+                  machineId: state.machineId,
+                  deviceId: state.deviceId,
+                  publicKey: state.publicKey,
+                  privateKey: state.privateKey,
+                }))
                 access = next.accessToken
                 refresh = next.refreshToken || refresh
                 expires = next.expiresAt
@@ -532,6 +557,8 @@ function browserMethod({ enterprise }) {
               avatar: who?.avatar ?? callback.avatar ?? "",
               machineId: state.machineId,
               deviceId: state.deviceId,
+              publicKey: state.publicKey,
+              privateKey: state.privateKey,
               authClientId: authClientId ?? "",
               realm: enterprise ? "enterprise" : "consumer",
               accountType: enterprise ? "enterprise" : "personal",

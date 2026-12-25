@@ -4,9 +4,10 @@ import assert from "node:assert/strict"
 import { readFileSync, existsSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
+import { verify } from "node:crypto"
 
 import { collect, createTranslator, describeCode, isSignInCode, TraeError } from "../stream.mjs"
-import { chatBody, traeMessages, traeTools } from "../trae.mjs"
+import { chatBody, createDeviceKey, deviceProof, loginState, refreshToken, traeMessages, traeTools } from "../trae.mjs"
 
 const here = dirname(fileURLToPath(import.meta.url))
 const probe = join(here, "..", "..", "trae-probe")
@@ -366,6 +367,43 @@ test("an error in the callback is surfaced", () => {
 
 console.log("\npersonal credits validation")
 
+test("the device proof uses the IDE's signed payload and a verifiable P-256 key", () => {
+  const key = createDeviceKey()
+  assert.match(key.publicKey, /^-----BEGIN PUBLIC KEY-----/)
+  assert.match(key.privateKey, /^-----BEGIN PRIVATE KEY-----/)
+  const proof = deviceProof("ono9krqynydwx5", "RT-test", key.privateKey, { timestamp: 1798158000, nonce: "00112233445566778899aabbccddeeff" })
+  const payload = ["POST", "/trae/api/v3/oauth/ExchangeToken", "ono9krqynydwx5", "RT-test", "1798158000", "00112233445566778899aabbccddeeff"].join("\n")
+  assert.equal(verify("sha256", Buffer.from(payload), key.publicKey, Buffer.from(proof.Signature, "base64")), true)
+  assert.equal(proof.Timestamp, 1798158000)
+  assert.equal(proof.Nonce, "00112233445566778899aabbccddeeff")
+})
+
+test("a refresh without the original device private key asks for a fresh login", () => {
+  assert.throws(() => deviceProof("client", "RT-test", ""), /重新登录/)
+})
+
+test("refreshToken sends DeviceInfo and a valid DeviceProof, without an auth-code grant", async () => {
+  const key = createDeviceKey()
+  await withMockFetch((_url, init) => {
+    const body = JSON.parse(init.body)
+    assert.equal(body.RefreshToken, "RT-test")
+    assert.equal(body.AuthCode, undefined)
+    assert.equal(body.DeviceInfo.DevicePublicKey, key.publicKey)
+    assert.equal(body.DeviceInfo.DeviceID, "123456789012345")
+    assert.ok(body.DeviceProof.Signature)
+    assert.ok(body.DeviceProof.Timestamp > 0)
+    assert.match(body.DeviceProof.Nonce, /^[0-9a-f]{32}$/)
+    const proof = body.DeviceProof
+    const payload = ["POST", "/trae/api/v3/oauth/ExchangeToken", body.ClientID, body.RefreshToken, String(proof.Timestamp), proof.Nonce].join("\n")
+    assert.equal(verify("sha256", Buffer.from(payload), key.publicKey, Buffer.from(proof.Signature, "base64")), true)
+    assert.equal(init.headers["x-cloudide-token"], "AT-old")
+    return { Result: { Token: "AT-new", RefreshToken: "RT-new", TokenExpireAt: 1900000000 } }
+  }, async () => {
+    const next = await refreshToken({ accessToken: "AT-old", refreshToken: "RT-test", deviceId: "123456789012345", machineId: "a".repeat(64), ...key })
+    assert.equal(next.accessToken, "AT-new")
+  })
+})
+
 test("the full consumer login accepts a wrapped callback and verifies its token", async () => {
   const original = globalThis.fetch
   const paths = []
@@ -377,6 +415,8 @@ test("the full consumer login accepts a wrapped callback and verifies its token"
       const body = JSON.parse(init.body)
       assert.equal(body.AuthCode, "AC-browser")
       assert.ok(body.CodeVerifier)
+      assert.match(body.DeviceInfo.DevicePublicKey, /^-----BEGIN PUBLIC KEY-----/)
+      assert.equal(body.DeviceProof, undefined)
       return new Response(JSON.stringify({ Result: { Token: "AT-browser", RefreshToken: "RT-browser", TokenExpireAt: 1900000000 } }))
     }
     if (url.pathname.endsWith("/GetUserInfo")) {
@@ -401,7 +441,43 @@ test("the full consumer login accepts a wrapped callback and verifies its token"
     assert.equal(account.refresh, "RT-browser")
     assert.equal(account.uid, "u-browser")
     assert.equal(account.accountType, "personal")
+    assert.match(account.publicKey, /^-----BEGIN PUBLIC KEY-----/)
+    assert.match(account.privateKey, /^-----BEGIN PRIVATE KEY-----/)
     assert.deepEqual(paths, ["/trae/api/v3/oauth/ExchangeToken", "/cloudide/api/v3/trae/GetUserInfo"])
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test("a refresh-token callback binds the device proof to this login's key", async () => {
+  const original = globalThis.fetch
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(String(input))
+    if (url.hostname === "127.0.0.1") return original(input, init)
+    if (url.pathname.endsWith("/ExchangeToken")) {
+      const body = JSON.parse(init.body)
+      assert.ok(body.DeviceProof?.Signature)
+      const payload = ["POST", "/trae/api/v3/oauth/ExchangeToken", body.ClientID, body.RefreshToken, String(body.DeviceProof.Timestamp), body.DeviceProof.Nonce].join("\n")
+      assert.equal(verify("sha256", Buffer.from(payload), body.DeviceInfo.DevicePublicKey, Buffer.from(body.DeviceProof.Signature, "base64")), true)
+      return new Response(JSON.stringify({ Result: { Token: "AT-browser", RefreshToken: "RT-next", TokenExpireAt: 1900000000 } }))
+    }
+    if (url.pathname.endsWith("/GetUserInfo")) return new Response(JSON.stringify({ Result: { UserID: "u-browser", ScreenName: "Personal" } }))
+    throw new Error(`unexpected upstream request: ${url.hostname}`)
+  }
+  try {
+    const plugin = await TraeCNAuthPlugin()
+    const authorization = await plugin.auth.methods[0].authorize()
+    const target = new URL(authorization.url).searchParams.get("auth_callback_url")
+    const callback = new URL(target)
+    callback.searchParams.set("refreshToken", "RT-callback")
+    await original(callback)
+    const account = await authorization.callback()
+    assert.equal(account.type, "success")
+    assert.equal(account.access, "AT-browser")
+    assert.match(account.privateKey, /^-----BEGIN PRIVATE KEY-----/)
+    const refreshed = await plugin.auth.refresh(account)
+    assert.equal(refreshed.privateKey, account.privateKey)
+    assert.equal(refreshed.publicKey, account.publicKey)
   } finally {
     globalThis.fetch = original
   }
@@ -711,4 +787,4 @@ if (existsSync(capture)) {
 await testQueue
 
 console.log(`\n${passed} passed, ${failed} failed`)
-process.exit(failed ? 1 : 0)
+process.exitCode = failed ? 1 : 0

@@ -211,7 +211,14 @@ export async function forwardWithRoutes({
     try { upstream = await open(credential, payload) }
     catch (error) { return errorResponse(502, messageOf(error), error?.signIn) }
     if (upstream.status >= 400) {
-      const failure = classifyUpstreamError(upstream.status, await upstream.text().catch(() => ""), describeCode, isSignInCode)
+      const text = await upstream.text().catch(() => "")
+      const failure = classifyUpstreamError(upstream.status, text, describeCode, isSignInCode)
+      if (upstream.status === 403 && /access_rejected\s*\[U002\]/i.test(text)) {
+        failure.signIn = "expired"
+        failure.status = 401
+        failure.retry = false
+        failure.message = "Trae 拒绝了当前设备身份（U002）。请重新登录该账号，使授权、设备密钥和模型请求绑定到同一设备；不要只刷新模型。"
+      }
       if (failure.plan != null) planRefusal = failure
       lastRouteError = failure
       if (failure.signIn) return errorResponse(failure.status, failure.message, failure.signIn)

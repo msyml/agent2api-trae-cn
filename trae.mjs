@@ -97,6 +97,17 @@ function normalizeHost(value) {
   } catch { return "" }
 }
 
+function authHostOf(credential) {
+  const named = normalizeHost(credential?.authHost)
+  if (named) {
+    try {
+      const hostname = new URL(named).hostname.toLowerCase()
+      if (hostname === "trae.cn" || hostname.endsWith(".trae.cn")) return named
+    } catch { /* fall through to the standard host */ }
+  }
+  return HOSTS.auth
+}
+
 function isModelHost(host, realm) {
   try {
     const hostname = new URL(host).hostname.toLowerCase()
@@ -382,9 +393,10 @@ export function parseCallback(query) {
     uid: String(info?.UserID ?? info?.userId ?? pick("userId", "user_id") ?? ""),
     nickname: String(info?.ScreenName ?? info?.screenName ?? info?.Nickname ?? ""),
     avatar: String(info?.AvatarUrl ?? info?.avatarUrl ?? ""),
-    loginHost: firstOf(credential, ["host", "loginHost", "consoleHost"]) || pick("loginHost", "login_host", "LoginHost", "host", "consoleHost"),
-    modelHost: firstOf(credential, ["host", "apiHost", "modelHost", "consoleHost"]) || pick("host", "Host", "apiHost", "ApiHost", "modelHost", "ModelHost", "consoleHost"),
-    authHost: pick("authHost", "auth_host", "AuthHost"),
+    accountScope: String(info?.account?.scope ?? info?.account?.loginScope ?? info?.scope ?? info?.loginScope ?? ""),
+    loginHost: firstOf(credential, ["host", "loginHost", "consoleHost"]) || firstOf(info, ["Host", "host", "ConsoleHost", "consoleHost"]) || pick("loginHost", "login_host", "LoginHost", "host", "consoleHost"),
+    modelHost: firstOf(credential, ["host", "apiHost", "modelHost", "consoleHost"]) || firstOf(info, ["Host", "host", "ApiHost", "apiHost", "ConsoleHost", "consoleHost"]) || pick("host", "Host", "apiHost", "ApiHost", "modelHost", "ModelHost", "consoleHost"),
+    authHost: firstOf(info, ["AuthHost", "authHost", "auth_host"]) || pick("authHost", "auth_host", "AuthHost"),
   }
 }
 
@@ -550,7 +562,7 @@ export async function refreshToken(credential) {
   for (const clientId of candidates) {
     const info = deviceInfo({ ...credential, variant: credential.variant || "ide" })
     const res = await postJson(
-      `${HOSTS.auth}${PATHS.exchangeToken}`,
+      `${authHostOf(credential)}${PATHS.exchangeToken}`,
       {
         ClientID: clientId,
         ClientSecret: "",
@@ -648,7 +660,7 @@ function normalizeExpiry(value) {
 export async function userInfo(credential) {
   if (!credential?.accessToken) return null
   const res = await postJson(
-    `${HOSTS.auth}${PATHS.userInfo}`,
+    `${authHostOf(credential)}${PATHS.userInfo}`,
     { ReqSource: "IDE", IDEVersion: versions.ideVersion, GetUIDFusionInfo: true },
     { "content-type": "application/json", "x-cloudide-token": credential.accessToken },
     { timeout: 15000 }
@@ -663,7 +675,7 @@ export async function userInfo(credential) {
   const result = res.json?.Result
   if (!result || typeof result !== "object") throw new TraeError("Trae 登录凭据校验失败：响应里没有用户信息")
   return {
-    uid: String(result.UserID ?? result.userId ?? ""),
+    uid: String(result.UserID ?? result.userId ?? result.UID ?? ""),
     nickname: String(result.ScreenName ?? result.Nickname ?? result.Name ?? ""),
     avatar: String(result.AvatarUrl ?? ""),
     email: String(result.NonPlainTextEmail ?? result.Email ?? ""),
@@ -1105,7 +1117,7 @@ export async function openChat(credential, body) {
 
 // credits reads the account's allowance from the credits page.
 export async function credits(credential) {
-  if (credential?.realm === "enterprise" || credential?.accountType === "enterprise" || credential?.enterprise === true) {
+  if (credential?.realm === "enterprise" || credential?.accountType === "enterprise" || credential?.enterprise === true || credential?.accountScope === "saas") {
     throw new TraeError("企业版使用席位额度，不能用个人版积分接口校验")
   }
   if (!credential?.accessToken) throw new TraeError("个人版积分校验需要有效的访问令牌")

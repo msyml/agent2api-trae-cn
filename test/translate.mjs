@@ -413,11 +413,16 @@ test("the full consumer login accepts a wrapped callback and verifies its token"
     paths.push(url.pathname)
     if (url.pathname.endsWith("/ExchangeToken")) {
       const body = JSON.parse(init.body)
-      assert.equal(body.AuthCode, "AC-browser")
-      assert.ok(body.CodeVerifier)
-      assert.match(body.DeviceInfo.DevicePublicKey, /^-----BEGIN PUBLIC KEY-----/)
-      assert.equal(body.DeviceProof, undefined)
-      return new Response(JSON.stringify({ Result: { Token: "AT-browser", RefreshToken: "RT-browser", TokenExpireAt: 1900000000 } }))
+      if (body.AuthCode) {
+        assert.equal(body.AuthCode, "AC-browser")
+        assert.ok(body.CodeVerifier)
+        assert.match(body.DeviceInfo.DevicePublicKey, /^-----BEGIN PUBLIC KEY-----/)
+        assert.equal(body.DeviceProof, undefined)
+        return new Response(JSON.stringify({ Result: { Token: "AT-initial", RefreshToken: "RT-initial", TokenExpireAt: 1900000000 } }))
+      }
+      assert.equal(body.RefreshToken, "RT-initial")
+      assert.ok(body.DeviceProof?.Signature)
+      return new Response(JSON.stringify({ Result: { Token: "AT-bound", RefreshToken: "RT-bound", TokenExpireAt: 1900000000 } }))
     }
     if (url.pathname.endsWith("/GetUserInfo")) {
       return new Response(JSON.stringify({ Result: { UserID: "u-browser", ScreenName: "Personal" } }))
@@ -437,13 +442,48 @@ test("the full consumer login accepts a wrapped callback and verifies its token"
     assert.match(await page.text(), /授权完成/)
     const account = await authorization.callback()
     assert.equal(account.type, "success")
-    assert.equal(account.access, "AT-browser")
-    assert.equal(account.refresh, "RT-browser")
+    assert.equal(account.access, "AT-bound")
+    assert.equal(account.refresh, "RT-bound")
     assert.equal(account.uid, "u-browser")
     assert.equal(account.accountType, "personal")
     assert.match(account.publicKey, /^-----BEGIN PUBLIC KEY-----/)
     assert.match(account.privateKey, /^-----BEGIN PRIVATE KEY-----/)
-    assert.deepEqual(paths, ["/trae/api/v3/oauth/ExchangeToken", "/cloudide/api/v3/trae/GetUserInfo"])
+    assert.deepEqual(paths, ["/trae/api/v3/oauth/ExchangeToken", "/trae/api/v3/oauth/ExchangeToken", "/cloudide/api/v3/trae/GetUserInfo"])
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test("an enterprise userJwt keeps its console token and validates on its auth host", async () => {
+  const original = globalThis.fetch
+  const requests = []
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(String(input))
+    if (url.hostname === "127.0.0.1") return original(input, init)
+    requests.push(url)
+    assert.equal(url.hostname, "tenant.trae.cn")
+    assert.equal(url.pathname, "/cloudide/api/v3/trae/GetUserInfo")
+    assert.equal(init.headers["x-cloudide-token"], "AT-enterprise")
+    return new Response(JSON.stringify({ Result: { UserID: "u-enterprise", ScreenName: "Enterprise" } }))
+  }
+  try {
+    const plugin = await TraeCNAuthPlugin()
+    const authorization = await plugin.auth.methods[1].authorize()
+    const target = new URL(authorization.url).searchParams.get("auth_callback_url")
+    const callback = new URL(target)
+    callback.searchParams.set("userJwt", JSON.stringify({ Token: "AT-enterprise", RefreshToken: "RT-enterprise", TokenExpireAt: 1900000000 }))
+    callback.searchParams.set("userInfo", JSON.stringify({ UserID: "u-enterprise", ScreenName: "Enterprise", Host: "console.enterprise.trae.cn", AuthHost: "tenant.trae.cn", loginScope: "saas" }))
+    callback.searchParams.set("host", "console.enterprise.trae.cn")
+    await original(callback)
+    const account = await authorization.callback()
+    assert.equal(account.type, "success")
+    assert.equal(account.access, "AT-enterprise")
+    assert.equal(account.refresh, "RT-enterprise")
+    assert.equal(account.realm, "enterprise")
+    assert.equal(account.accountScope, "saas")
+    assert.equal(account.authHost, "tenant.trae.cn")
+    assert.equal(account.modelHost, "console.enterprise.trae.cn")
+    assert.equal(requests.length, 1)
   } finally {
     globalThis.fetch = original
   }

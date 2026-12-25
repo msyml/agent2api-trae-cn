@@ -1,6 +1,6 @@
 {
   "name": "agent2api-trae-cn",
-  "version": "1.0.16",
+  "version": "1.0.17",
   "description": "Trae CN 提供商：版本自适应、浏览器授权登录、模型目录（含 Max 档）、流式对话与积分查询",
   "type": "module",
   "main": "./index.mjs",

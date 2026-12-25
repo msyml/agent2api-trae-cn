@@ -421,16 +421,21 @@ export async function TraeCNAuthPlugin() {
             let verifiedRefresh = refresh
             let verifiedExpires = Number(parsed.expires ?? parsed.expiresAt ?? 0) || 0
             let verifiedClientId = String(parsed.authClientId ?? "")
+            const verifiedAuthHost = String(parsed.authHost ?? parsed.host ?? "")
+            const verifiedDevice = {
+              ...parsed,
+              authHost: verifiedAuthHost,
+              publicKey: String(parsed.publicKey ?? ""),
+              privateKey: String(parsed.privateKey ?? ""),
+            }
             let who
             try {
-              if (!verifiedAccess) {
-                const next = await refreshToken(credentialOf({ ...parsed, access, refresh, authClientId: verifiedClientId }))
-                verifiedAccess = next.accessToken
-                verifiedRefresh = next.refreshToken || refresh
-                verifiedExpires = next.expiresAt
-                verifiedClientId = next.authClientId || verifiedClientId
-              }
-              who = await userInfo(credentialOf({ access: verifiedAccess, refresh: verifiedRefresh }))
+              const next = await refreshToken(credentialOf({ ...verifiedDevice, access: verifiedAccess, refresh: verifiedRefresh, authClientId: verifiedClientId }))
+              verifiedAccess = next.accessToken
+              verifiedRefresh = next.refreshToken || verifiedRefresh
+              verifiedExpires = next.expiresAt || verifiedExpires
+              verifiedClientId = next.authClientId || verifiedClientId
+              who = await userInfo(credentialOf({ ...verifiedDevice, access: verifiedAccess, refresh: verifiedRefresh }))
             } catch (error) {
               return { type: "failed", error: messageOf(error) }
             }
@@ -445,6 +450,7 @@ export async function TraeCNAuthPlugin() {
               deviceId: String(parsed.deviceId ?? ""),
               publicKey: String(parsed.publicKey ?? ""),
               privateKey: String(parsed.privateKey ?? ""),
+              authHost: verifiedAuthHost,
               authClientId: verifiedClientId,
             }
           },
@@ -504,29 +510,35 @@ function browserMethod({ enterprise }) {
             let expires = callback.expiresAt
             let authClientId = callback.clientId
 
-            if (!access) {
-              if (refresh) {
-                // Either page may hand back a refresh token directly.
-                const next = await withinDeadline(refreshToken({
-                  accessToken: access,
-                  refreshToken: refresh,
-                  authClientId,
-                  machineId: state.machineId,
-                  deviceId: state.deviceId,
-                  publicKey: state.publicKey,
-                  privateKey: state.privateKey,
-                }))
-                access = next.accessToken
-                refresh = next.refreshToken || refresh
-                expires = next.expiresAt
-                authClientId = next.authClientId || authClientId
-              } else if (callback.authCode) {
-                const next = await withinDeadline(exchangeAuthCode(state, callback.authCode))
-                access = next.accessToken
-                refresh = next.refreshToken
-                expires = next.expiresAt
-                authClientId = next.authClientId || authClientId
-              }
+            if (!access && !refresh && callback.authCode) {
+              const next = await withinDeadline(exchangeAuthCode(state, callback.authCode))
+              access = next.accessToken
+              refresh = next.refreshToken
+              expires = next.expiresAt
+              authClientId = next.authClientId || authClientId
+            }
+
+            // A web token is only the initial authorization. Bind it once to
+            // this installation before using the models; an authCode above is
+            // exchanged first, so it takes the same single binding exchange.
+            // The enterprise console already issued its token for the seat.
+            // Do not immediately exchange that token as a consumer IDE token;
+            // only a refresh-only callback needs an exchange at sign-in.
+            if (refresh && (!access || !enterprise)) {
+              const next = await withinDeadline(refreshToken({
+                accessToken: access,
+                refreshToken: refresh,
+                authClientId,
+                authHost: callback.authHost,
+                machineId: state.machineId,
+                deviceId: state.deviceId,
+                publicKey: state.publicKey,
+                privateKey: state.privateKey,
+              }))
+              access = next.accessToken
+              refresh = next.refreshToken || refresh
+              expires = next.expiresAt || expires
+              authClientId = next.authClientId || authClientId
             }
             if (!access && !refresh) return { type: "failed", error: "回调里没有授权码也没有令牌" }
 
@@ -540,7 +552,7 @@ function browserMethod({ enterprise }) {
             // waiting on an unusable account.
             let who = null
             try {
-              who = await withinDeadline(userInfo(credentialOf({ access, refresh })))
+              who = await withinDeadline(userInfo(credentialOf({ access, refresh, authHost: callback.authHost })))
             } catch (error) {
               if (error instanceof TraeError) throw error
               if (!callback.uid && !callback.nickname) {
@@ -566,6 +578,7 @@ function browserMethod({ enterprise }) {
               host: callback.modelHost || callback.loginHost || (enterprise ? ENTERPRISE_MODEL_HOST : ""),
               apiHost: callback.modelHost || callback.loginHost || (enterprise ? ENTERPRISE_MODEL_HOST : ""),
               authHost: callback.authHost || (enterprise ? ENTERPRISE_MODEL_HOST : ""),
+              accountScope: callback.accountScope,
               enterprise: Boolean(enterprise),
             }
           } catch (error) {

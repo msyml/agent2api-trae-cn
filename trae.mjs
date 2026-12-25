@@ -282,7 +282,7 @@ export function loginState({ variant = "ide" } = {}) {
     // IDE's identity or an account from another computer: the same tuple is
     // persisted in the credential and reused by every later exchange/chat.
     machineId: randomBytes(32).toString("hex"),
-    deviceId: randomDigits(16),
+    deviceId: randomDigits(15),
   }
 }
 
@@ -1042,14 +1042,63 @@ function sendChat(credential, body) {
   })
 }
 
+// Login and renewal keep the stored device because the refresh token and
+// DeviceProof are bound to it. For an older 16/32 sign-in, however, the model
+// host rejects that identity before checking the token. Its chat fallback is
+// a stable 15-digit/64-hex identity, derived locally (never copied from an
+// installed IDE). It does not change renewal or the saved credential.
+const chatDeviceStates = new Map()
+
+function chatDeviceKey(credential) {
+  return String(credential?.uid || credential?.refreshToken || credential?.accessToken || "")
+}
+
+function oldChatDevice(credential) {
+  return /^\d{16}$/.test(String(credential?.deviceId ?? "")) && /^[0-9a-f]{32}$/i.test(String(credential?.machineId ?? ""))
+}
+
+function derivedChatDevice(credential) {
+  const id = String(credential?.deviceId ?? "")
+  const mid = String(credential?.machineId ?? "")
+  const uid = String(credential?.uid ?? "")
+  const seed = `${id}\0${uid}\0${credential?.refreshToken ?? ""}`
+  const deviceId = /^\d{15}$/.test(id)
+    ? id
+    : String(100_000_000_000_000n + (BigInt("0x" + createHash("sha256").update(`trae-cn-device\0${seed}`).digest("hex").slice(0, 30)) % 900_000_000_000_000n))
+  const machineId = /^[0-9a-f]{64}$/i.test(mid)
+    ? mid
+    : createHash("sha256").update(`trae-cn-machine\0${seed}`).digest("hex")
+  return deviceId === id && machineId === mid ? credential : { ...credential, deviceId, machineId }
+}
+
 // openChat performs the request and returns the raw Response so the caller can
 // stream it. A business error inside a 200 body is the caller's to detect.
 export async function openChat(credential, body) {
-  // Do not retry with a different device. Device id, machine id, public key
-  // and refresh token form one credential. Substituting a generated device at
-  // request time makes the token/device binding *less* consistent, and it was
-  // only remembered in this process, so a restart changed it yet again.
-  return sendChat(credential, body)
+  const key = chatDeviceKey(credential)
+  const state = chatDeviceStates.get(key)
+  const derived = derivedChatDevice(credential)
+  const eligible = oldChatDevice(credential) && derived !== credential && state !== "rejected"
+  const response = await sendChat(state === "accepted" ? derived : credential, body)
+  if (response.status !== 403 || !eligible || state === "accepted") return response
+
+  const text = await response.text()
+  let refused = false
+  try {
+    const error = JSON.parse(text)
+    refused = Number(error?.code) === 4011
+  } catch { /* retain the original non-JSON error below */ }
+  if (!refused) return new Response(text, { status: response.status, statusText: response.statusText, headers: response.headers })
+
+  // Only 4011 warrants this once-per-process fallback. If the alternate
+  // identity is not authenticated either, restore the original failure and
+  // do not use it again; this prevents a device fallback hiding a real 1001.
+  const retry = await sendChat(derived, body)
+  if (retry.status === 200) {
+    chatDeviceStates.set(key, "accepted")
+    return retry
+  }
+  chatDeviceStates.set(key, "rejected")
+  return new Response(text, { status: response.status, statusText: response.statusText, headers: response.headers })
 }
 
 /* ───────────────────────────── credits ───────────────────────────── */

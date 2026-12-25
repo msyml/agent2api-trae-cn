@@ -24,19 +24,20 @@ const credential = (uid) => ({
   accessToken: `access-${uid}`,
   refreshToken: `refresh-${uid}`,
   uid,
-  deviceId: "1234567890123456",
-  machineId: "12345678-1234-1234-1234-123456789012",
+  deviceId: "123456789012345",
+  machineId: "a".repeat(64),
 })
 
-await test("each installation generates a 16-digit device id and 64-hex machine id", () => {
+await test("each installation generates a safe 15-digit device id and 64-hex machine id", () => {
   for (let i = 0; i < 32; i++) {
     const state = loginState()
-    assert.match(state.deviceId, /^[1-9]\d{15}$/)
+    assert.match(state.deviceId, /^[1-9]\d{14}$/)
+    assert.ok(BigInt(state.deviceId) <= 4_503_599_627_370_494n)
     assert.match(state.machineId, /^[0-9a-f]{64}$/)
   }
 })
 
-await test("U002 never swaps the device bound during sign-in", async () => {
+await test("a fresh 15/64 sign-in never swaps the device bound during sign-in", async () => {
   const calls = []
   const responses = [refusal(), refusal()]
   const originalFetch = globalThis.fetch
@@ -79,21 +80,47 @@ await test("other 403 responses are returned unchanged without a device retry", 
   }
 })
 
-await test("repeated U002 responses preserve the original device identity", async () => {
+await test("an old 16/32 sign-in retries chat as a stable 15/64 without changing renewal identity", async () => {
   const calls = []
-  const responses = [refusal(), refusal(), refusal()]
+  const responses = [refusal(), accepted(), accepted()]
   const originalFetch = globalThis.fetch
   globalThis.fetch = async (_url, init) => {
     calls.push(new Headers(init.headers))
     return responses.shift()
   }
   try {
-    const auth = credential("fallback-refused")
-    assert.equal((await openChat(auth, { messages: [] })).status, 403)
-    assert.equal(calls.length, 1)
-    assert.equal((await openChat(auth, { messages: [] })).status, 403)
+    const auth = { ...credential("fallback-success"), deviceId: "1234567890123456", machineId: "b".repeat(32) }
+    assert.equal((await openChat(auth, { messages: [] })).status, 200)
     assert.equal(calls.length, 2)
-    assert.equal(calls[1].get("x-device-id"), auth.deviceId)
+    assert.equal((await openChat(auth, { messages: [] })).status, 200)
+    assert.equal(calls.length, 3)
+    assert.equal(calls[1].get("x-device-id"), calls[2].get("x-device-id"))
+    assert.match(calls[1].get("x-device-id"), /^[1-9]\d{14}$/)
+    assert.match(calls[1].get("x-machine-id"), /^[0-9a-f]{64}$/)
+    assert.equal(auth.deviceId, "1234567890123456")
+    assert.equal(auth.machineId, "b".repeat(32))
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+await test("a rejected old-device fallback retains the original U002 and is not repeated", async () => {
+  const calls = []
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = async (_url, init) => {
+    calls.push(new Headers(init.headers))
+    return refusal()
+  }
+  try {
+    const auth = { ...credential("fallback-refused"), deviceId: "1234567890123456", machineId: "b".repeat(32) }
+    const first = await openChat(auth, { messages: [] })
+    assert.equal(first.status, 403)
+    assert.match(await first.text(), /U002/)
+    assert.equal(calls.length, 2)
+    assert.notEqual(calls[0].get("x-device-id"), calls[1].get("x-device-id"))
+    assert.equal((await openChat(auth, { messages: [] })).status, 403)
+    assert.equal(calls.length, 3)
+    assert.equal(calls[2].get("x-device-id"), auth.deviceId)
   } finally {
     globalThis.fetch = originalFetch
   }

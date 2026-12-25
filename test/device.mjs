@@ -52,7 +52,7 @@ await test("a fresh 15/64 sign-in never swaps the device bound during sign-in", 
     assert.equal(calls.length, 1)
     assert.equal(calls[0].headers.get("x-device-id"), auth.deviceId)
     assert.equal(calls[0].headers.get("x-machine-id"), auth.machineId)
-    assert.equal(calls[0].headers.get("x-uid"), null)
+    assert.equal(calls[0].headers.get("x-uid"), auth.uid)
 
     await openChat(auth, { messages: [] })
     assert.equal(calls.length, 2)

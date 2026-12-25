@@ -454,7 +454,7 @@ test("the full consumer login accepts a wrapped callback and verifies its token"
   }
 })
 
-test("an enterprise userJwt keeps its console token and validates on its auth host", async () => {
+test("an enterprise userJwt keeps its console token and accepts its callback identity", async () => {
   const original = globalThis.fetch
   const requests = []
   globalThis.fetch = async (input, init = {}) => {
@@ -483,7 +483,34 @@ test("an enterprise userJwt keeps its console token and validates on its auth ho
     assert.equal(account.accountScope, "saas")
     assert.equal(account.authHost, "tenant.trae.cn")
     assert.equal(account.modelHost, "console.enterprise.trae.cn")
-    assert.equal(requests.length, 1)
+    assert.equal(requests.length, 0)
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+test("enterprise login accepts its callback identity when consumer GetUserInfo returns 20315", async () => {
+  const original = globalThis.fetch
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(String(input))
+    if (url.hostname === "127.0.0.1") return original(input, init)
+    throw new Error("enterprise userJwt must not require the consumer user-info endpoint")
+  }
+  try {
+    const plugin = await TraeCNAuthPlugin()
+    const authorization = await plugin.auth.methods[1].authorize()
+    const target = new URL(authorization.url).searchParams.get("auth_callback_url")
+    const callback = new URL(target)
+    callback.searchParams.set("userJwt", JSON.stringify({ Token: "AT-enterprise", RefreshToken: "RT-enterprise", TokenExpireAt: 1900000000 }))
+    callback.searchParams.set("userInfo", JSON.stringify({ UserID: "u-enterprise", ScreenName: "Enterprise", Host: "console.enterprise.trae.cn", AuthHost: "console.enterprise.trae.cn", loginScope: "saas" }))
+    callback.searchParams.set("host", "console.enterprise.trae.cn")
+    await original(callback)
+    const account = await authorization.callback()
+    assert.equal(account.type, "success")
+    assert.equal(account.uid, "u-enterprise")
+    assert.equal(account.nickname, "Enterprise")
+    assert.equal(account.access, "AT-enterprise")
+    assert.equal(account.refresh, "RT-enterprise")
   } finally {
     globalThis.fetch = original
   }

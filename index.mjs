@@ -542,21 +542,20 @@ function browserMethod({ enterprise }) {
             }
             if (!access && !refresh) return { type: "failed", error: "回调里没有授权码也没有令牌" }
 
-            // Identity is a reading, not a gate: a GetUserInfo failure must not
-            // throw away an authorization that already succeeded. The callback's
-            // own echo fills the gap.
-            // The identity call also verifies that the token really belongs to
-            // a personal/enterprise Trae account. A transient network failure
-            // may fall back to callback identity, but an upstream rejection or
-            // malformed success must fail the login instead of leaving the UI
-            // waiting on an unusable account.
+            // The consumer IDE's GetUserInfo is not an enterprise-console
+            // compatibility gate. A console userJwt already carries both the
+            // account identity and its token; the console may legitimately
+            // answer this consumer endpoint with 20315. Preserve the original
+            // behavior: fall back to the callback identity for enterprise.
             let who = null
-            try {
-              who = await withinDeadline(userInfo(credentialOf({ access, refresh, authHost: callback.authHost })))
-            } catch (error) {
-              if (error instanceof TraeError) throw error
-              if (!callback.uid && !callback.nickname) {
-                return { type: "failed", error: `浏览器授权已收到，但账号校验暂时不可用：${messageOf(error)}` }
+            if (!enterprise || !callback.accessToken) {
+              try {
+                who = await withinDeadline(userInfo(credentialOf({ access, refresh, authHost: callback.authHost })))
+              } catch (error) {
+                if (error instanceof TraeError) throw error
+                if (!callback.uid && !callback.nickname) {
+                  return { type: "failed", error: `浏览器授权已收到，但账号校验暂时不可用：${messageOf(error)}` }
+                }
               }
             }
             return {

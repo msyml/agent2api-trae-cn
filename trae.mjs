@@ -194,6 +194,7 @@ function identityHeaders(credential, { stream = false } = {}) {
     "x-plugin-channel": "icube-ai",
     "request-traffic-type": "prod",
   })
+  if (credential?.uid) headers["x-uid"] = credential.uid
   if (credential?.machineId) headers["x-machine-id"] = credential.machineId
   if (credential?.deviceId) headers["x-device-id"] = credential.deviceId
   return headers

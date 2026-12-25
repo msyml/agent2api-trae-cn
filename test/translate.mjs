@@ -5,24 +5,31 @@ import { readFileSync, existsSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
-import { collect, createTranslator, describeCode, isSignInCode, TraeError } from "../src/stream.mjs"
-import { chatBody, traeMessages, traeTools } from "../src/trae.mjs"
+import { collect, createTranslator, describeCode, isSignInCode, TraeError } from "../stream.mjs"
+import { chatBody, traeMessages, traeTools } from "../trae.mjs"
 
 const here = dirname(fileURLToPath(import.meta.url))
 const probe = join(here, "..", "..", "trae-probe")
 
 let passed = 0
 let failed = 0
+let testQueue = Promise.resolve()
 
 function test(name, fn) {
-  try {
-    fn()
-    passed++
-    console.log(`  ok   ${name}`)
-  } catch (error) {
-    failed++
-    console.log(`  FAIL ${name}\n       ${error.message}`)
-  }
+  // Some cases mock the process-wide fetch. Keep declaration order and never
+  // let the next test replace that mock while an asynchronous case is running.
+  const running = testQueue.then(async () => {
+    try {
+      await fn()
+      passed++
+      console.log(`  ok   ${name}`)
+    } catch (error) {
+      failed++
+      console.log(`  FAIL ${name}\n       ${error.message}`)
+    }
+  })
+  testQueue = running
+  return running
 }
 
 function framesOf(raw, meta = { id: "x", model: "m" }) {
@@ -226,7 +233,8 @@ console.log("\ncallback parsing")
 // The consumer page sends an authCode; the enterprise console sends userJwt
 // (a JSON blob with the token pair) plus userInfo. Both must land on the same
 // fields, or one realm silently produces an empty credential.
-import { parseCallback, authorizationUrl, ENTERPRISE_HOST, ENTERPRISE_MODEL_HOST, HOSTS, isChatEntry, selectRoutes, modelHostOf } from "../src/trae.mjs"
+import { parseCallback, authorizationUrl, ENTERPRISE_HOST, ENTERPRISE_MODEL_HOST, HOSTS, isChatEntry, selectRoutes, modelHostOf } from "../trae.mjs"
+import { TraeCNAuthPlugin } from "../index.mjs"
 
 test("catalogue hides custom slots, helper usages, disabled and invisible entries", () => {
   const keep = { config_name: "deepseek-v4.1-flash", usage: "chat_completion", config_switch: true }
@@ -293,6 +301,36 @@ test("the consumer page's refreshToken is read", () => {
   assert.equal(c.refreshToken, "RT-9")
 })
 
+test("a callback wrapped in url= keeps the consumer authCode", () => {
+  const callback = "http://127.0.0.1:51234/authorize?authCode=AC-nested&loginHost=www.trae.cn"
+  const c = parseCallback(`url=${encodeURIComponent(callback)}`)
+  assert.equal(c.authCode, "AC-nested")
+  assert.equal(c.loginHost, "www.trae.cn")
+})
+
+test("a remote wrapper URL is never accepted as a credential source", () => {
+  const callback = "https://attacker.invalid/authorize?authCode=AC-remote"
+  assert.equal(parseCallback(`url=${encodeURIComponent(callback)}`).authCode, "")
+})
+
+test("the IDE's double-encoded callback and authCodeInfo are accepted", () => {
+  const query = `userInfo=${encodeURIComponent(JSON.stringify({ UserID: "u-2" }))}&authCodeInfo=${encodeURIComponent(JSON.stringify({ AuthCode: "AC-ide" }))}`
+  const c = parseCallback(encodeURIComponent(query))
+  assert.equal(c.authCode, "AC-ide")
+  assert.equal(c.uid, "u-2")
+})
+
+test("a malformed percent escape does not discard a direct authCode", () => {
+  assert.equal(parseCallback("authCode=AC%raw&userInfo=%").authCode, "AC%raw")
+})
+
+test("a credential envelope preserves the refresh token and model host", () => {
+  const credential = JSON.stringify({ refreshToken: "RT-envelope", host: "api5-normal.mchost.guru" })
+  const c = parseCallback(`credential=${encodeURIComponent(credential)}`)
+  assert.equal(c.refreshToken, "RT-envelope")
+  assert.equal(c.modelHost, "api5-normal.mchost.guru")
+})
+
 test("the enterprise console's userJwt is unpacked into the token pair", () => {
   const jwt = JSON.stringify({ Token: "AT-1", RefreshToken: "RT-1", ClientID: "cid", TokenExpireAt: 1900000000000 })
   const info = JSON.stringify({ UserID: "u-1", ScreenName: "张三", AvatarUrl: "https://a/b.png" })
@@ -324,6 +362,115 @@ test("a malformed userJwt does not throw", () => {
 test("an error in the callback is surfaced", () => {
   const c = parseCallback("error=access_denied")
   assert.match(c.error, /access_denied/)
+})
+
+console.log("\npersonal credits validation")
+
+test("the full consumer login accepts a wrapped callback and verifies its token", async () => {
+  const original = globalThis.fetch
+  const paths = []
+  globalThis.fetch = async (input, init = {}) => {
+    const url = new URL(String(input))
+    if (url.hostname === "127.0.0.1") return original(input, init)
+    paths.push(url.pathname)
+    if (url.pathname.endsWith("/ExchangeToken")) {
+      const body = JSON.parse(init.body)
+      assert.equal(body.AuthCode, "AC-browser")
+      assert.ok(body.CodeVerifier)
+      return new Response(JSON.stringify({ Result: { Token: "AT-browser", RefreshToken: "RT-browser", TokenExpireAt: 1900000000 } }))
+    }
+    if (url.pathname.endsWith("/GetUserInfo")) {
+      return new Response(JSON.stringify({ Result: { UserID: "u-browser", ScreenName: "Personal" } }))
+    }
+    throw new Error(`unexpected upstream request: ${url.hostname}`)
+  }
+  try {
+    const plugin = await TraeCNAuthPlugin()
+    const authorization = await plugin.auth.methods[0].authorize()
+    const target = new URL(authorization.url).searchParams.get("auth_callback_url")
+    const nested = new URL(target)
+    nested.searchParams.set("authCode", "AC-browser")
+    const relay = new URL(target)
+    relay.searchParams.set("url", nested.href)
+    const page = await original(relay)
+    assert.equal(page.status, 200)
+    assert.match(await page.text(), /授权完成/)
+    const account = await authorization.callback()
+    assert.equal(account.type, "success")
+    assert.equal(account.access, "AT-browser")
+    assert.equal(account.refresh, "RT-browser")
+    assert.equal(account.uid, "u-browser")
+    assert.equal(account.accountType, "personal")
+    assert.deepEqual(paths, ["/trae/api/v3/oauth/ExchangeToken", "/cloudide/api/v3/trae/GetUserInfo"])
+  } finally {
+    globalThis.fetch = original
+  }
+})
+
+async function withMockFetch(reply, run) {
+  const original = globalThis.fetch
+  const calls = []
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), init })
+    const value = typeof reply === "function" ? await reply(url, init) : reply
+    return new Response(JSON.stringify(value), { status: 200, headers: { "content-type": "application/json" } })
+  }
+  return run(calls).finally(() => { globalThis.fetch = original })
+}
+
+const { credits } = await import("../trae.mjs")
+
+test("the usage hook returns the balance field required by the host", async () => {
+  await withMockFetch({ code: 0, total_balance: 0, is_credits_billing: true, balance_summary: [{ source: 1, total_balance: 0 }] }, async () => {
+    const plugin = await TraeCNAuthPlugin()
+    const usage = await plugin.auth.usage(async () => ({ type: "oauth", access: "test-token", realm: "consumer" }))
+    assert.equal(usage.error, undefined)
+    assert.equal(usage.balance, 0)
+    assert.equal(usage.windows[0].balance, 0)
+  })
+})
+
+await test("a personal credits reply validates the balance and splits its sources", async () => {
+  await withMockFetch({
+    code: 0,
+    total_balance: 1250,
+    is_credits_billing: true,
+    balance_summary: [{ source: 1, total_balance: 1000 }, { source: 2, total_balance: 250 }],
+    usage_summary: { consumed_amount: 50 },
+  }, async (calls) => {
+    const page = await credits({ accessToken: "test-token" })
+    assert.equal(page.available, 1250)
+    assert.equal(page.traeBalance, 1000)
+    assert.equal(page.doubaoBalance, 250)
+    assert.equal(page.consumed, 50)
+    assert.equal(JSON.parse(calls[0].init.body).req_source, 1)
+  })
+})
+
+await test("an empty balance_summary is a verified zero, not an error", async () => {
+  await withMockFetch({ code: 0, balance_summary: [] }, async () => {
+    assert.equal((await credits({ accessToken: "test-token" })).available, 0)
+  })
+})
+
+await test("a credits business error is never reported as a zero balance", async () => {
+  await withMockFetch({ code: 20315, message: "login expired" }, async () => {
+    await assert.rejects(() => credits({ accessToken: "expired-token" }), (error) => {
+      assert.equal(error.signIn, "expired")
+      assert.match(error.message, /登录态失效/)
+      return true
+    })
+  })
+})
+
+await test("a malformed credits reply fails validation explicitly", async () => {
+  await withMockFetch({ code: 0 }, async () => {
+    await assert.rejects(() => credits({ accessToken: "test-token" }), /balance_summary/)
+  })
+})
+
+await test("enterprise allowance is not sent to the personal credits endpoint", async () => {
+  await assert.rejects(() => credits({ accessToken: "test-token", realm: "enterprise" }), /企业版/)
 })
 
 test("the enterprise sign-in starts at the console, not the consumer site", () => {
@@ -381,7 +528,7 @@ test("a solo request still produces a solo-shaped URL", () => {
 
 console.log("\nroute failover")
 
-import { forwardWithRoutes, errorResponse } from "../src/routing.mjs"
+import { forwardWithRoutes, errorResponse } from "../routing.mjs"
 import { ReadableStream } from "node:stream/web"
 
 console.log("\nundefined/stale catalogue entries")
@@ -430,7 +577,7 @@ test("route helper provides a default response builder when injection is omitted
   })
   assert.equal(response.status, 200)
   assert.match(response.headers.get("content-type"), /text\/event-stream/)
-  assert.match(await response.text(), /data:.*chat\\.completion\\.chunk/)
+  assert.match(await response.text(), /data:.*chat\.completion\.chunk/)
 })
 
 test("4001 on first function retries next function and returns its stream", async () => {
@@ -451,7 +598,7 @@ test("4001 on first function retries next function and returns its stream", asyn
 test("metadata and timing preamble do not hide a later 200-stream error", async () => {
   const tried = []
   const preambleThenError = () => new Response(new ReadableStream({ start(c) {
-    c.enqueue(new TextEncoder().encode('event:metadata\\ndata:{"model":"","session_id":"s"}\\n\\nevent:timing_cost\\ndata:{"name":"llm_raw_chat_v2"}\\n\\nevent:error\\ndata:{"code":4023,"message":"wrong function"}\\n\\n'))
+    c.enqueue(new TextEncoder().encode('event:metadata\ndata:{"model":"","session_id":"s"}\n\nevent:timing_cost\ndata:{"name":"llm_raw_chat_v2"}\n\nevent:error\ndata:{"code":4023,"message":"wrong function"}\n\n'))
     c.close()
   } }), { status: 200, headers: { "content-type": "text/event-stream" } })
   const response = await forwardWithRoutes({
@@ -463,7 +610,7 @@ test("metadata and timing preamble do not hide a later 200-stream error", async 
   })
   assert.deepEqual(tried, ["chat_v3", "solo_agent"])
   assert.equal(response.status, 200)
-  assert.match(await response.text(), /data:.*chat\\.completion\\.chunk/)
+  assert.match(await response.text(), /data:.*chat\.completion\.chunk/)
 })
 
 test("200-stream 4023 retries; plan 1005 is retained if all routes refuse", async () => {
@@ -560,6 +707,8 @@ if (existsSync(capture)) {
 } else {
   console.log("  skip (no live capture at ../trae-probe/stream-full.txt)")
 }
+
+await testQueue
 
 console.log(`\n${passed} passed, ${failed} failed`)
 process.exit(failed ? 1 : 0)

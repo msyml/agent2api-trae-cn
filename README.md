@@ -94,6 +94,15 @@ Trae 用「客户端版本号」决定一个客户端能做什么。版本号写
 回调地址的形状同样是死的：授权页把 `auth_callback_url` 正则校验成
 `^http://127.0.0.1:<port>/authorize$`，别的 host 或路径会在登录 UI 出现**之前**就报「登录失败」。
 
+个人版登录兼容直接回调、`url=` 包装的本机回调，以及 IDE 的 `authCodeInfo` JSON / 双层编码。
+回调后换证和账号校验共限时 2 分钟；失败会显示真实原因，不会只停留在「认证中」。
+
+## 个人版积分校验
+
+`usage` 调用个人 IDE 的 `ide_user_ent_usage`（`req_source: 1`），并校验 `balance_summary` 和
+`total_balance`。返回总积分、Trae / 豆包来源余额；字段缺失或业务错误会明确报错，不会当成 0 积分。
+返回宿主所需的 `balance`，因此已认证的零积分账号可触发额度不足检查。企业版不使用此接口。
+
 ## 安装
 
 这是一个 **script 插件**（`package.json` + `.mjs`，由 Agent2API 自带的 Bun 运行时加载）。
@@ -144,8 +153,8 @@ powershell -ExecutionPolicy Bypass -File build.ps1 -NoTgz
 ## 测试
 
 ```bash
-node test/translate.mjs   # 离线：流翻译 / 工具调用 / 请求体 / 回调解析 / 错误码（29 项）
-node test/host.mjs        # 宿主加载：包形状、登录方式、loader 契约（12 项）
+node test/translate.mjs   # 离线：流翻译 / 工具调用 / 回调与完整模拟登录 / 个人积分校验（58 项）
+node test/host.mjs        # 宿主加载：包形状、登录方式、loader 契约（13 项）
 node test/live.mjs        # 真实上游：目录、对话、Max 路由、工具调用、余额（7 项，需本机已登录账号）
 ```
 

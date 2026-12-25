@@ -10,10 +10,9 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
-import * as pluginModule from "../src/index.mjs"
 
 const here = dirname(fileURLToPath(import.meta.url))
-const src = join(here, "..", "src")
+const src = join(here, "..")
 
 let passed = 0
 let failed = 0
@@ -41,7 +40,7 @@ console.log("package load")
 
 const dir = mkdtempSync(join(tmpdir(), "trae-cn-"))
 try {
-  cpSync(src, dir, { recursive: true })
+  cpSync(src, dir, { recursive: true, filter: (path) => !["node_modules", "dist", "test", ".git"].some((part) => path.split(/[\\/]/).includes(part)) })
 
   const mod = await import(pathToFileURL(join(dir, "index.mjs")).href)
 

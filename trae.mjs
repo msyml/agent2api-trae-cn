@@ -324,14 +324,7 @@ function deviceInfo(state) {
 // So a userJwt is unpacked here into the same token fields; a caller then
 // never has to know which page it came from.
 export function parseCallback(query) {
-  const pairs = new Map()
-  for (const part of query.split("&")) {
-    if (!part) continue
-    const at = part.indexOf("=")
-    const key = decodeURIComponent((at < 0 ? part : part.slice(0, at)).replace(/\+/g, " "))
-    const value = decodeURIComponent((at < 0 ? "" : part.slice(at + 1)).replace(/\+/g, " "))
-    if (!pairs.has(key)) pairs.set(key, value)
-  }
+  const pairs = callbackPairs(query)
   const pick = (...keys) => {
     for (const key of keys) {
       const value = pairs.get(key)
@@ -344,14 +337,16 @@ export function parseCallback(query) {
   // The enterprise console hands the token over as JSON in `userJwt`.
   const jwt = jsonOf(pick("userJwt", "user_jwt", "UserJWT"))
   const info = jsonOf(pick("userInfo", "user_info", "UserInfo"))
+  const codeInfo = jsonOf(pick("authCodeInfo", "auth_code_info"))
+  const credential = jsonOf(pick("credential"))
 
   const accessToken = firstOf(jwt, ["Token", "token", "AccessToken", "accessToken"])
   const jwtRefresh = firstOf(jwt, ["RefreshToken", "refreshToken", "refresh_token"])
 
   return {
     error: error ? `Trae 授权回调报告失败：${error}` : "",
-    authCode: pick("authCode", "auth_code", "AuthCode", "authorization_code", "code"),
-    refreshToken: jwtRefresh || pick("refreshToken", "refresh_token", "RefreshToken", "refresh-token"),
+    authCode: firstOf(codeInfo, ["AuthCode", "authCode", "auth_code"]) || pick("authCode", "auth_code", "AuthCode", "authorization_code", "code"),
+    refreshToken: jwtRefresh || firstOf(credential, ["refreshToken", "refresh_token", "RefreshToken"]) || pick("refreshToken", "refresh_token", "RefreshToken", "refresh-token"),
     // Only the enterprise page gives an access token directly; the consumer
     // page gives a code and the token is exchanged afterwards.
     accessToken,
@@ -364,10 +359,87 @@ export function parseCallback(query) {
     uid: String(info?.UserID ?? info?.userId ?? pick("userId", "user_id") ?? ""),
     nickname: String(info?.ScreenName ?? info?.screenName ?? info?.Nickname ?? ""),
     avatar: String(info?.AvatarUrl ?? info?.avatarUrl ?? ""),
-    loginHost: pick("loginHost", "login_host", "LoginHost", "host", "consoleHost"),
-    modelHost: pick("host", "Host", "apiHost", "ApiHost", "modelHost", "ModelHost", "consoleHost"),
+    loginHost: firstOf(credential, ["host", "loginHost", "consoleHost"]) || pick("loginHost", "login_host", "LoginHost", "host", "consoleHost"),
+    modelHost: firstOf(credential, ["host", "apiHost", "modelHost", "consoleHost"]) || pick("host", "Host", "apiHost", "ApiHost", "modelHost", "ModelHost", "consoleHost"),
     authHost: pick("authHost", "auth_host", "AuthHost"),
   }
+}
+
+// Recent authorization pages sometimes wrap the real callback in `url=...`.
+// The Agent2API manual-callback relay uses that form as well. Unwrap only
+// loopback HTTP callbacks; an arbitrary remote URL must not become a source
+// of credentials. The IDE also double-decodes the outer query and accepts an
+// authCodeInfo JSON envelope, so tolerate that legacy encoding without ever
+// decoding an individual token twice (a token may legitimately contain "%").
+function callbackPairs(query) {
+  const pairs = new Map()
+  const visit = (text, nested = false) => {
+    const source = String(text ?? "").replace(/^\?/, "")
+    let params
+    try {
+      params = new URLSearchParams(source)
+    } catch {
+      return
+    }
+    for (const [key, value] of params) if (!pairs.has(key)) pairs.set(key, value)
+    if (nested) return
+
+    // The IDE first runs decodeURIComponent over the entire callback and
+    // retries querystring parsing when userInfo is not valid JSON. Reproduce
+    // that bounded fallback only for an encoded outer envelope: never run it
+    // on a normal callback, where it could double-decode token contents.
+    if (!hasCallbackMaterial(pairs) && /%(25)?(26|3D)/i.test(source)) {
+      try {
+        const decoded = decodeURIComponent(source)
+        if (decoded !== source) {
+          const outer = new URLSearchParams(decoded)
+          const extra = new Map()
+          for (const [key, value] of outer) extra.set(key, value)
+          if (hasCallbackMaterial(extra)) for (const [key, value] of extra) pairs.set(key, value)
+        }
+      } catch {
+        // A stray percent escape is ignored just as it is by URLSearchParams.
+      }
+    }
+
+    // The consumer callback historically contained userInfo=...%26authCodeInfo
+    // =... inside an already encoded outer value. URLSearchParams decodes the
+    // outer value for us; inspect its inner query only when no direct code or
+    // token was supplied, so a malformed unrelated field cannot hide a valid
+    // top-level credential.
+    if (!hasCallbackMaterial(pairs)) {
+      for (const [key, value] of [...pairs]) {
+        if (!["userInfo", "user_info", "UserInfo"].includes(key)) continue
+        if (!value.includes("=") || !value.includes("authCode")) continue
+        const inner = value.slice(value.indexOf("?") + 1)
+        const decoded = jsonOf(inner)
+        if (decoded) continue
+        visit(inner, true)
+      }
+    }
+
+    for (const key of ["url", "callback", "callback_url", "redirect_url"]) {
+      const value = pairs.get(key)
+      if (!value) continue
+      let target
+      try {
+        target = new URL(value)
+      } catch {
+        continue
+      }
+      if (target.protocol !== "http:" || !["127.0.0.1", "localhost", "[::1]"].includes(target.hostname)) continue
+      if (target.pathname !== CALLBACK_PATH) continue
+      visit(target.search.slice(1), true)
+      break
+    }
+  }
+  visit(query)
+  return pairs
+}
+
+function hasCallbackMaterial(pairs) {
+  return ["authCode", "auth_code", "AuthCode", "authCodeInfo", "code", "refreshToken", "refresh_token", "RefreshToken", "userJwt", "user_jwt", "UserJWT", "credential"]
+    .some((key) => Boolean(pairs.get(key)))
 }
 
 function jsonOf(text) {
@@ -411,9 +483,17 @@ export async function exchangeAuthCode(state, authCode) {
       "content-type": "application/json",
       "x-cloudide-token": "",
       "user-agent": `Trae/${versions.ideVersion}`,
-    })
+    }, { timeout: 15000 })
     if (res.status >= 400) {
-      errors.push(`${url} => HTTP ${res.status} ${codeOf(res) ?? trim(res.text)}`)
+      const code = Number(codeOf(res))
+      const error = new TraeError(`Trae 换证失败：${describeCode(code) ?? `HTTP ${res.status} ${trim(res.text)}`}`, {
+        code: Number.isFinite(code) ? code : undefined,
+        signIn: isSignInCode(code) || [401, 403].includes(res.status) ? "expired" : undefined,
+      })
+      // The authorization code was refused; another network attempt cannot
+      // repair it. Return the actual cause so the host stops showing "认证中".
+      if ([400, 401, 403, 404].includes(res.status)) throw error
+      errors.push(error.message)
       continue
     }
     const parsed = parseTokens(res.json)
@@ -533,15 +613,26 @@ function normalizeExpiry(value) {
 }
 
 // userInfo reads the account's identity. It is a reading, not a gate: a
-// failure here must not lose an authorization that already succeeded.
+// network failure here must not lose an authorization that already succeeded.
+// A rejected credential or malformed success response, however, must not be
+// silently converted into an anonymous but apparently valid account.
 export async function userInfo(credential) {
+  if (!credential?.accessToken) return null
   const res = await postJson(
     `${HOSTS.auth}${PATHS.userInfo}`,
     { ReqSource: "IDE", IDEVersion: versions.ideVersion, GetUIDFusionInfo: true },
-    { "content-type": "application/json", "x-cloudide-token": credential.accessToken }
+    { "content-type": "application/json", "x-cloudide-token": credential.accessToken },
+    { timeout: 15000 }
   )
+  if (res.status >= 400) {
+    const code = Number(codeOf(res))
+    throw new TraeError(`Trae 登录凭据校验失败：${describeCode(code) ?? `HTTP ${res.status} ${trim(res.text)}`}`, {
+      code: Number.isFinite(code) ? code : undefined,
+      signIn: isSignInCode(code) || [401, 403].includes(res.status) ? "expired" : undefined,
+    })
+  }
   const result = res.json?.Result
-  if (!result || typeof result !== "object") return null
+  if (!result || typeof result !== "object") throw new TraeError("Trae 登录凭据校验失败：响应里没有用户信息")
   return {
     uid: String(result.UserID ?? result.userId ?? ""),
     nickname: String(result.ScreenName ?? result.Nickname ?? result.Name ?? ""),
@@ -973,20 +1064,57 @@ export async function openChat(credential, body) {
 
 // credits reads the account's allowance from the credits page.
 export async function credits(credential) {
+  if (credential?.realm === "enterprise" || credential?.accountType === "enterprise" || credential?.enterprise === true) {
+    throw new TraeError("企业版使用席位额度，不能用个人版积分接口校验")
+  }
+  if (!credential?.accessToken) throw new TraeError("个人版积分校验需要有效的访问令牌")
   const res = await postJson(
     `${HOSTS.auth}${PATHS.usage}`,
-    { require_usage: true, req_source: 0 },
-    { "content-type": "application/json", "authorization": `Cloud-IDE-JWT ${credential.accessToken}` }
+    // This is the personal IDE's own request. Enterprise seats have a
+    // different allowance and are deliberately excluded above.
+    { require_usage: true, req_source: 1 },
+    { "content-type": "application/json", "authorization": `Cloud-IDE-JWT ${credential.accessToken}` },
+    { timeout: 15000 }
   )
-  if (res.status >= 400) throw new TraeError(`Trae 余额读取失败：HTTP ${res.status} ${trim(res.text)}`)
+  if (res.status >= 400) {
+    const code = Number(codeOf(res))
+    throw new TraeError(`Trae 个人版积分校验失败：${describeCode(code) ?? `HTTP ${res.status} ${trim(res.text)}`}`, {
+      code: Number.isFinite(code) ? code : undefined,
+      signIn: isSignInCode(code) || [401, 403].includes(res.status) ? "expired" : undefined,
+    })
+  }
   const json = res.json ?? {}
-  const total = Number(json.total_balance)
+  const code = Number(json.code ?? json.ResponseMetadata?.Error?.Code)
+  if (Number.isFinite(code) && code !== 0) {
+    throw new TraeError(`Trae 个人版积分校验失败：${describeCode(code) ?? `${json.message ?? json.ResponseMetadata?.Error?.Message ?? "上游业务错误"}（code ${code}）`}`, {
+      code,
+      signIn: isSignInCode(code) ? "expired" : undefined,
+    })
+  }
+  const total = typeof json.total_balance === "number" ? json.total_balance : NaN
   const consumed = Number(json.usage_summary?.consumed_amount)
+  // A missing balance is not zero: it usually means the credential or the
+  // response shape is wrong. Require the same evidence the installed IDE uses
+  // before declaring that this is a usable personal credits account.
+  if (!Array.isArray(json.balance_summary)) {
+    throw new TraeError("Trae 个人版积分校验失败：响应缺少 balance_summary，无法确认余额")
+  }
+  const available = json.total_balance === undefined && json.balance_summary.length === 0 ? 0 : total
+  if (!Number.isFinite(available)) throw new TraeError("Trae 个人版积分校验失败：total_balance 不是有效数字")
+  const sources = json.balance_summary.map((entry) => ({
+    source: Number(entry?.source) === 1 ? "trae" : Number(entry?.source) === 2 ? "doubao" : "unknown",
+    available: Number(entry?.total_balance),
+  }))
+  if (sources.some((entry) => entry.source === "unknown" || !Number.isFinite(entry.available))) {
+    throw new TraeError("Trae 个人版积分校验失败：balance_summary 格式无效")
+  }
   return {
-    available: Number.isFinite(total) ? total : null,
+    available,
     consumed: Number.isFinite(consumed) ? consumed : null,
     unit: "credits",
-    plan: json.is_credits_billing ? "credits" : null,
+    plan: json.is_credits_billing ? "credits" : "personal",
+    traeBalance: sources.find((entry) => entry.source === "trae")?.available ?? null,
+    doubaoBalance: sources.find((entry) => entry.source === "doubao")?.available ?? null,
     raw: json,
   }
 }

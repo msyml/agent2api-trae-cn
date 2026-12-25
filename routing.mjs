@@ -22,14 +22,18 @@ export function routeList(entry) {
   const seen = new Set()
   return [preferred, ...routes].filter((route) => {
     if (!route || typeof route !== "object") return false
-    const key = `${route.function ?? ""}|${route.modelName ?? ""}|${route.name ?? ""}`
+    // Only the function and upstream model_name determine a request. Display
+    // names may be shared by sibling configs, and the preferred route can have
+    // a blank model_name in older cached catalogues; neither may discard a
+    // real fallback route before it has been tried.
+    const key = `${route.function ?? ""}|${route.modelName ?? ""}`
     if (!route.function || seen.has(key)) return false
     seen.add(key)
     return true
   })
 }
 
-function parseBusinessError(text) {
+function parseBusinessError(text, describeCode = defaultDescribeCode, isSignInCode = defaultIsSignInCode) {
   try {
     const json = JSON.parse(text)
     const code = String(json?.code ?? json?.ResponseMetadata?.Error?.Code ?? "")
@@ -37,7 +41,10 @@ function parseBusinessError(text) {
     const extra = typeof rawExtra === "string" ? JSON.parse(rawExtra) : rawExtra
     const plan = extra && typeof extra === "object" && extra.plan != null ? extra.plan : null
     const upstreamMessage = String(json?.message ?? json?.ResponseMetadata?.Error?.Message ?? "")
-    const retry = RETRYABLE_ROUTE_CODES.has(code) && !(code === "1005" && plan != null)
+    // A route can return 1005 just because that function has no entitlement,
+    // while a sibling chat function still works. Try the remaining routes;
+    // after they fail, `planRefusal` preserves the real plan diagnostic.
+    const retry = RETRYABLE_ROUTE_CODES.has(code)
     const message = code === "1005" && plan != null
       ? `当前套餐不包含该模型（code 1005，plan ${plan}），请换模型或升级套餐`
       : describeCode(code) ?? upstreamMessage ?? `Trae 返回错误 ${code || "?"}`
@@ -58,8 +65,8 @@ export function errorResponse(status, message, signIn) {
   return new Response(JSON.stringify({ error: { message, type: "trae_error" } }), { status, headers })
 }
 
-function classifyUpstreamError(status, text) {
-  const parsed = parseBusinessError(text)
+function classifyUpstreamError(status, text, describeCode, isSignInCode) {
+  const parsed = parseBusinessError(text, describeCode, isSignInCode)
   if (parsed) return { ...parsed, status: parsed.signIn ? 401 : status }
   return {
     code: "",
@@ -75,7 +82,7 @@ function messageOf(error) {
   return String(error?.message ?? error)
 }
 
-async function peekTraeStream(response, maxBytes = 128 * 1024) {
+async function peekTraeStream(response, maxBytes = 128 * 1024, describeCode = defaultDescribeCode, isSignInCode = defaultIsSignInCode) {
   const reader = response.body?.getReader()
   if (!reader) return { error: { status: 502, message: "Trae 返回了空响应流", retry: false } }
   const decoder = new TextDecoder()
@@ -89,7 +96,7 @@ async function peekTraeStream(response, maxBytes = 128 * 1024) {
       if (line.startsWith("event:")) event = line.slice(6).trim()
       else if (line.startsWith("data:")) data.push(line.slice(5).trimStart())
     }
-    if (event === "error") return { kind: "error", parsed: parseBusinessError(data.join("\n")) }
+    if (event === "error") return { kind: "error", parsed: parseBusinessError(data.join("\n"), describeCode, isSignInCode) }
     if (event === "output" || event === "done") return { kind: "start" }
     return null
   }
@@ -204,14 +211,14 @@ export async function forwardWithRoutes({
     try { upstream = await open(credential, payload) }
     catch (error) { return errorResponse(502, messageOf(error), error?.signIn) }
     if (upstream.status >= 400) {
-      const failure = classifyUpstreamError(upstream.status, await upstream.text().catch(() => ""))
+      const failure = classifyUpstreamError(upstream.status, await upstream.text().catch(() => ""), describeCode, isSignInCode)
       if (failure.plan != null) planRefusal = failure
       lastRouteError = failure
       if (failure.signIn) return errorResponse(failure.status, failure.message, failure.signIn)
       if (failure.retry) continue
       return errorResponse(failure.status, failure.message, failure.signIn)
     }
-    const first = await peekTraeStream(upstream)
+    const first = await peekTraeStream(upstream, 128 * 1024, describeCode, isSignInCode)
     if (first.error) {
       lastRouteError = first.error
       if (first.error.plan != null) planRefusal = first.error

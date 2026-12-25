@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { HOSTS, PATHS, APP_ID, FUNCTIONS, versions } from "../src/trae.mjs"
+import { HOSTS, PATHS, APP_ID, FUNCTIONS, versions } from "../trae.mjs"
 
 const here = dirname(fileURLToPath(import.meta.url))
 const probe = join(here, "..", "..", "trae-probe")

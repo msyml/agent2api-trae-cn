@@ -53,6 +53,7 @@ import { routeList, errorResponse, forwardWithRoutes } from "./routing.mjs"
 const PROVIDER_ID = "trae-cn-ide"
 const LEAD_MS = 6 * 3600 * 1000 // renew six hours before expiry
 const SIGN_IN_TIMEOUT_MS = 5 * 60 * 1000
+const CALLBACK_FINISH_TIMEOUT_MS = 2 * 60 * 1000
 
 // The catalogue before an account exists. Real entries replace it on the first
 // successful read; keeping a few here means the provider is selectable and a
@@ -164,7 +165,7 @@ function signIn({ enterprise = false, variant = "ide" } = {}) {
     server.once("error", reject)
     server.listen(0, "127.0.0.1", () => {
       const port = server.address().port
-      resolve({ state, port, url: authorizationUrl({ port, state, enterprise }), done: arrived })
+      resolve({ state, port, url: authorizationUrl({ port, state, enterprise }), done: arrived, deadline: Date.now() + CALLBACK_FINISH_TIMEOUT_MS })
     })
   })
 
@@ -282,19 +283,22 @@ export async function TraeCNAuthPlugin() {
             windows.push({
               name: "Credits",
               display: `${round(page.available)} credits`,
-              amount: round(page.available),
+              balance: round(page.available),
               unit: "credits",
               unlimited: false,
             })
           }
           return {
-            plan: page.plan ?? "Credits",
+            plan: page.plan === "credits" ? "个人版 · 积分" : "个人版",
             user: auth.nickname || auth.uid || "",
             windows,
-            ...(page.available != null ? { available: page.available } : {}),
+            // The host reads `balance`, not `available`. Supplying both the
+            // summary balance and window balance makes zero credits enforceable
+            // by its allowance check (cached for five minutes) as well as shown.
+            ...(page.available != null ? { balance: page.available } : {}),
           }
         } catch (error) {
-          return { error: messageOf(error) }
+          return { error: messageOf(error), ...(error?.signIn ? { signIn: error.signIn } : {}) }
         }
       },
 
@@ -398,17 +402,33 @@ export async function TraeCNAuthPlugin() {
             const access = String(parsed.access ?? parsed.accessToken ?? parsed.Token ?? "")
             const refresh = String(parsed.refresh ?? parsed.refreshToken ?? parsed.RefreshToken ?? "")
             if (!access && !refresh) return { type: "failed", error: "凭据里没有 access 或 refresh" }
-            const who = await userInfo(credentialOf({ access, refresh })).catch(() => null)
+            let verifiedAccess = access
+            let verifiedRefresh = refresh
+            let verifiedExpires = Number(parsed.expires ?? parsed.expiresAt ?? 0) || 0
+            let verifiedClientId = String(parsed.authClientId ?? "")
+            let who
+            try {
+              if (!verifiedAccess) {
+                const next = await refreshToken(credentialOf({ access, refresh, authClientId: verifiedClientId }))
+                verifiedAccess = next.accessToken
+                verifiedRefresh = next.refreshToken || refresh
+                verifiedExpires = next.expiresAt
+                verifiedClientId = next.authClientId || verifiedClientId
+              }
+              who = await userInfo(credentialOf({ access: verifiedAccess, refresh: verifiedRefresh }))
+            } catch (error) {
+              return { type: "failed", error: messageOf(error) }
+            }
             return {
               type: "success",
-              refresh,
-              access,
-              expires: Number(parsed.expires ?? parsed.expiresAt ?? 0) || 0,
+              refresh: verifiedRefresh,
+              access: verifiedAccess,
+              expires: verifiedExpires,
               uid: who?.uid ?? String(parsed.uid ?? ""),
               nickname: who?.nickname ?? String(parsed.nickname ?? ""),
               machineId: String(parsed.machineId ?? ""),
               deviceId: String(parsed.deviceId ?? ""),
-              authClientId: String(parsed.authClientId ?? ""),
+              authClientId: verifiedClientId,
             }
           },
         },
@@ -448,6 +468,19 @@ function browserMethod({ enterprise }) {
           try {
             const callback = await flow.done
             const state = flow.state
+            const withinDeadline = async (promise) => {
+              let timer
+              try {
+                return await Promise.race([
+                  promise,
+                  new Promise((_, reject) => {
+                    timer = setTimeout(() => reject(new TraeError("登录认证超时：已收到浏览器回调，但换证或账号校验未完成，请重试")), Math.max(1, flow.deadline - Date.now()))
+                  }),
+                ])
+              } finally {
+                clearTimeout(timer)
+              }
+            }
 
             let access = callback.accessToken
             let refresh = callback.refreshToken
@@ -457,13 +490,13 @@ function browserMethod({ enterprise }) {
             if (!access) {
               if (refresh) {
                 // Either page may hand back a refresh token directly.
-                const next = await refreshToken({ refreshToken: refresh, authClientId })
+                const next = await withinDeadline(refreshToken({ refreshToken: refresh, authClientId }))
                 access = next.accessToken
                 refresh = next.refreshToken || refresh
                 expires = next.expiresAt
                 authClientId = next.authClientId || authClientId
               } else if (callback.authCode) {
-                const next = await exchangeAuthCode(state, callback.authCode)
+                const next = await withinDeadline(exchangeAuthCode(state, callback.authCode))
                 access = next.accessToken
                 refresh = next.refreshToken
                 expires = next.expiresAt
@@ -475,7 +508,20 @@ function browserMethod({ enterprise }) {
             // Identity is a reading, not a gate: a GetUserInfo failure must not
             // throw away an authorization that already succeeded. The callback's
             // own echo fills the gap.
-            const who = await userInfo(credentialOf({ access, refresh })).catch(() => null)
+            // The identity call also verifies that the token really belongs to
+            // a personal/enterprise Trae account. A transient network failure
+            // may fall back to callback identity, but an upstream rejection or
+            // malformed success must fail the login instead of leaving the UI
+            // waiting on an unusable account.
+            let who = null
+            try {
+              who = await withinDeadline(userInfo(credentialOf({ access, refresh })))
+            } catch (error) {
+              if (error instanceof TraeError) throw error
+              if (!callback.uid && !callback.nickname) {
+                return { type: "failed", error: `浏览器授权已收到，但账号校验暂时不可用：${messageOf(error)}` }
+              }
+            }
             return {
               type: "success",
               refresh,
@@ -513,6 +559,10 @@ function statusOf(error) {
 
 function messageOf(error) {
   return String(error?.message ?? error)
+}
+
+function round(value) {
+  return Math.round(Number(value) * 100) / 100
 }
 
 function trim(text) {

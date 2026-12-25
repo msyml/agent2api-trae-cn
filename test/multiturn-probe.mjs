@@ -1,8 +1,8 @@
 import {readdirSync,readFileSync} from 'node:fs'
 import {dirname,join} from 'node:path'
 import {fileURLToPath} from 'node:url'
-import {models,chatBody,openChat} from '../src/trae.mjs'
-import {collect} from '../src/stream.mjs'
+import {models,chatBody,openChat} from '../trae.mjs'
+import {collect} from '../stream.mjs'
 const here=dirname(fileURLToPath(import.meta.url));const probe=join(here,'..','..','trae-probe');const f=readdirSync(probe).find(x=>x.startsWith('acct-trae')&&x.endsWith('.json'));const a=JSON.parse(readFileSync(join(probe,f),'utf8'));const c={accessToken:a.accessToken,refreshToken:a.refreshToken,uid:a.uid,machineId:a.machineId,deviceId:a.deviceId,authClientId:a.authClientId};const es=await models(c);const e=es.find(x=>x.advertised==='DeepSeek-V4-Flash');console.log('entry',e.id,e.function,e.modelName);
 const tools=[{type:'function',function:{name:'list_dir',description:'List files',parameters:{type:'object',properties:{dir:{type:'string'}},required:['dir']}}}];
 let msgs=[{role:'user',content:'List current directory using list_dir.'}];

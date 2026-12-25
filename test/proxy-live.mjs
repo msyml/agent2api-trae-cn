@@ -3,8 +3,8 @@
 // OpenAI-compatible request body the gateway sends is passed to the plugin hook.
 import { readdirSync, readFileSync } from "node:fs"
 import { join } from "node:path"
-import { TraeCNAuthPlugin } from "../src/index.mjs"
-import { models } from "../src/trae.mjs"
+import { TraeCNAuthPlugin } from "../index.mjs"
+import { models } from "../trae.mjs"
 
 const probe = "E:/dsh-defalut/trae-probe"
 const accountFile = readdirSync(probe).find((f) => f.startsWith("acct-trae") && f.endsWith(".json"))

@@ -11,8 +11,8 @@ import { readdirSync, readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 
-import { chatBody, credits, models, openChat, userInfo, versions } from "../src/trae.mjs"
-import { collect } from "../src/stream.mjs"
+import { chatBody, credits, models, openChat, userInfo, versions } from "../trae.mjs"
+import { collect } from "../stream.mjs"
 
 const here = dirname(fileURLToPath(import.meta.url))
 const probe = join(here, "..", "..", "trae-probe")

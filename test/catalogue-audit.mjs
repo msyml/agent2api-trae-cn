@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
-import { models } from "../src/trae.mjs"
+import { models } from "../trae.mjs"
 const here=dirname(fileURLToPath(import.meta.url)); const d=join(here,"..","..","trae-probe")
 const f=readdirSync(d).find(x=>x.startsWith("acct-trae")&&x.endsWith(".json"));const a=JSON.parse(readFileSync(join(d,f),"utf8"))
 const ms=await models({accessToken:a.accessToken,uid:a.uid,machineId:a.machineId,deviceId:a.deviceId})

@@ -1,4 +1,4 @@
-import { authorizationUrl, loginState, VARIANTS, versions } from '../src/trae.mjs'
+import { authorizationUrl, loginState, VARIANTS, versions } from '../trae.mjs'
 
 // Rebuild what the IDE's own buildLoginUrl produces, from its source formula,
 // and compare parameter NAMES with ours. A missing or extra parameter is how

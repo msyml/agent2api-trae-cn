@@ -1,7 +1,7 @@
 import {readFileSync} from 'node:fs'
 import {execFileSync} from 'node:child_process'
 import {createDecipheriv} from 'node:crypto'
-import {HOSTS,PATHS,APP_ID,FUNCTIONS,versions,modelHostOf} from '../src/trae.mjs'
+import {HOSTS,PATHS,APP_ID,FUNCTIONS,versions,modelHostOf} from '../trae.mjs'
 // Read/decrypt only the current local plugin account from Agent2API's own store.
 const py=`import sqlite3\nc=sqlite3.connect("file:C:/Users/chenhai1/.agent2api/agent2api.db?mode=ro",uri=True)\nr=c.execute("select data from accounts where provider='trae-cn-ide' limit 1").fetchone()\nprint(r[0] if r else '')`;
 const blob=execFileSync('python',['-c',py],{encoding:'utf8'}).trim();if(!blob)throw Error('No local Trae plugin account');

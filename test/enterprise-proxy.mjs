@@ -3,8 +3,8 @@
 import { readFileSync } from "node:fs"
 import { execFileSync } from "node:child_process"
 import { createDecipheriv } from "node:crypto"
-import { TraeCNAuthPlugin } from "../src/index.mjs"
-import { modelHostOf } from "../src/trae.mjs"
+import { TraeCNAuthPlugin } from "../index.mjs"
+import { modelHostOf } from "../trae.mjs"
 
 const py = `import sqlite3\nc=sqlite3.connect("file:C:/Users/chenhai1/.agent2api/agent2api.db?mode=ro",uri=True)\nr=c.execute("select data from accounts where provider='trae-cn-ide' limit 1").fetchone()\nprint(r[0] if r else '')`
 const encrypted = execFileSync("python", ["-c", py], { encoding: "utf8" }).trim()
